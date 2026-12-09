@@ -1,0 +1,3 @@
+.venv
+streaming/node_modules
+__pycache__/

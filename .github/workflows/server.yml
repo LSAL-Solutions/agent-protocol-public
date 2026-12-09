@@ -1,0 +1,107 @@
+# server/: every pull request and push to main that touches it, or the spec it serves, runs its suite. Actions are
+# pinned by commit, as upstream's release.yml pins them.
+#
+# On main, `image` builds the server's image and promotes it into quantlay-infra, as agent-harness's platform.yml does
+# for the harness: on the cluster's own runner (scale set `agent-protocol`, quantlay-infra platform/arc), through the
+# shared buildkitd, into registry.local, then ci/promote.py commits the digest to platform/agent-harness/
+# kustomization.yaml and Flux rolls agent-server. The image is the harness's platform image plus this server, so it
+# also follows the harness: the schedule rebuilds on the platform image infra pins once it moves
+# (ci/server_image.py), and does nothing while neither input has.
+#
+# Before it promotes, the new image must fit what quantlay-infra deploys (ci/fits_infra.py): infra's deploy check runs
+# the server's own `python -m ap_server --check` inside the new image over the settings infra's main gives it. An image
+# that wouldn't start with them isn't promoted; the next tick tries again, so it lands once the settings it needs do.
+name: server
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["server/**", "openapi.json", ".github/workflows/server.yml", "ci/**"]
+  push:
+    branches: [main]
+    paths: ["server/**", "openapi.json", ".github/workflows/server.yml", "ci/**"]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build and promote even when infra already runs this server on this platform image
+        type: boolean
+        default: false
+
+concurrency:
+  group: server-${{ github.ref }}
+  # a pull request's older run is moot; main's never is: an image job cancelled mid-promotion leaves a pushed image
+  # and no pin, so main's runs queue instead
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: server
+
+jobs:
+  pytest:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - name: Dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev]"
+      - name: Lint
+        run: .venv/bin/ruff check ap_server tests
+      - name: Tests
+        run: .venv/bin/python -m pytest -q
+
+  image:
+    # main only, after the suite passes (a scheduled run has no suite to wait for: the code it builds passed it)
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !failure() && !cancelled()
+    needs: pytest
+    runs-on: agent-protocol
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    env:
+      SERVER_IMAGE: registry.local:5000/agent-harness/agent-server
+      PLATFORM_IMAGE: registry.local:5000/agent-harness/platform
+      OVERLAY: platform/agent-harness/kustomization.yaml
+      BUILDKIT_HOST: tcp://buildkitd.arc-runners.svc.cluster.local:1234
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Tools (BuildKit's client, PyJWT and PyYAML; the plain runner image has none of them)
+        run: |
+          curl -fsSL https://github.com/moby/buildkit/releases/download/v0.25.1/buildkit-v0.25.1.linux-arm64.tar.gz | tar -xz -C "$RUNNER_TEMP" bin/buildctl
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          python -m pip install --disable-pip-version-check -q "pyjwt[crypto]" "PyYAML==6.0.3"
+      - name: What to build
+        id: plan
+        env:
+          FORCE: ${{ inputs.force }}
+        run: python ci/server_image.py
+      - name: Server image
+        id: build
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          buildctl build --frontend dockerfile.v0 --local context=server --local dockerfile=server --opt filename=Dockerfile \
+            --opt build-arg:BASE=${{ steps.plan.outputs.base }} \
+            --output type=image,name=${SERVER_IMAGE}:${{ github.sha }},push=true,registry.insecure=true \
+            --metadata-file server.json
+          echo "digest=$(python -c "import json;print(json.load(open('server.json'))['containerimage.digest'])")" >> "$GITHUB_OUTPUT"
+      - name: Fits what quantlay-infra deploys
+        if: steps.plan.outputs.build == 'true'
+        run: python ci/fits_infra.py --image "$SERVER_IMAGE@${{ steps.build.outputs.digest }}"
+      - name: Promote to the platform
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          python ci/promote.py --app agent-server --image "$SERVER_IMAGE" --env shared --overlay "$OVERLAY" \
+            --digest ${{ steps.build.outputs.digest }} --tree ${{ steps.plan.outputs.tree }}

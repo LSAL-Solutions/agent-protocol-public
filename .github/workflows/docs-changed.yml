@@ -1,0 +1,60 @@
+# Tell live-resume this repository's docs changed, so Ask's library on the résumé site reloads them (live-resume
+# .github/workflows/ingest.yml, `repository_dispatch: docs-changed`; its corpus-sources.yaml says what it reads). An
+# event on push, never a timer. The token is the CI GitHub App's (quantlay-ci: QUANTLAY_CI_APP_ID / QUANTLAY_CI_APP_KEY
+# on this repository's runners), minted for live-resume alone with contents: write, which a repository_dispatch needs,
+# and good for an hour. The App's key never leaves the runner; the token is masked.
+name: docs-changed
+
+on:
+  push:
+    branches: [main]
+    paths: ["README*.md", "**/README*.md", "docs/**"]
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: docs-changed
+  cancel-in-progress: true
+
+jobs:
+  notify:
+    runs-on: agent-protocol
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tell live-resume the docs changed
+        run: |
+          python -m pip install --disable-pip-version-check -q "pyjwt[crypto]==2.15.1"
+          python - <<'PY'
+          import json, os, time, urllib.request
+          import jwt
+
+          API, TARGET = "https://api.github.com", "LSAL-Solutions/live-resume"
+
+
+          def call(method, path, token, body=None):
+              req = urllib.request.Request(API + path, method=method,
+                                           data=None if body is None else json.dumps(body).encode(),
+                                           headers={"Authorization": f"Bearer {token}",
+                                                    "Accept": "application/vnd.github+json",
+                                                    "X-GitHub-Api-Version": "2022-11-28"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read()
+                  return json.loads(raw) if raw else None
+
+
+          now = int(time.time())
+          app = jwt.encode({"iat": now - 60, "exp": now + 540, "iss": os.environ["QUANTLAY_CI_APP_ID"]},
+                           os.environ["QUANTLAY_CI_APP_KEY"], algorithm="RS256")
+          installation = call("GET", f"/repos/{TARGET}/installation", app)["id"]
+          token = call("POST", f"/app/installations/{installation}/access_tokens", app,
+                       {"repositories": [TARGET.split("/")[1]], "permissions": {"contents": "write"}})["token"]
+          print(f"::add-mask::{token}")
+          call("POST", f"/repos/{TARGET}/dispatches", token,
+               {"event_type": "docs-changed",
+                "client_payload": {"repo": os.environ["GITHUB_REPOSITORY"], "sha": os.environ["GITHUB_SHA"]}})
+          print(f"live-resume told: docs changed in {os.environ['GITHUB_REPOSITORY']} at {os.environ['GITHUB_SHA'][:7]}")
+          PY
